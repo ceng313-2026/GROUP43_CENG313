@@ -46,3 +46,36 @@ def ink_hit_rate(ink: np.ndarray, x: np.ndarray, y: np.ndarray, tol: int = 2) ->
     for d in range(-tol, tol + 1):
         hit |= ink[np.clip(yi + d, 0, ink.shape[0] - 1), xi]
     return float(hit.mean()) if len(hit) else float("nan")
+
+
+# ----------------------------------------------------------------------------
+# Assignment 2: more of the clean-page template
+# ----------------------------------------------------------------------------
+# All values were measured once on our clean 0001 pages (they are the same on every page).
+
+TEMPLATE_W, TEMPLATE_H = 2200, 1700
+BIG_SQUARE = 39.3701                 # 5 mm grid square in px (200 dpi)
+GRID_X0, GRID_Y0 = 39.335, 7.043     # position of the first thick grid line (x and y)
+PULSE_X = (79.0, 118.0)              # the two vertical edges of the calibration pulse "П"
+X_SHIFT = 0.4                        # sub-pixel offset between a pixel column and the time it shows
+SEPARATOR = 5                        # half width (px) of the "|" mark at the start of leads in columns 1-3
+
+
+def cell_start(col: int) -> float:
+    """x of the first sample of column 0-3 (each column shows 2.5 s)."""
+    return X_START + col * 2.5 * PX_PER_S
+
+
+def lead_cell(lead: str):
+    """(row, column) of a lead's 2.5 s cell; the 10 s lead II strip is row 3, column 0."""
+    for r, row in enumerate(ROWS):
+        if lead in row:
+            return r, row.index(lead)
+    raise KeyError(lead)
+
+
+def label_boxes(row: int):
+    """Boxes (x0, x1, y0, y1) around the printed lead names ("I", "aVR", ...) of one row."""
+    zy = ZERO_Y[row]
+    cols = range(1) if row == 3 else range(4)
+    return [(int(cell_start(c)) + 1, int(cell_start(c)) + 62, zy + 28, zy + 62) for c in cols]
