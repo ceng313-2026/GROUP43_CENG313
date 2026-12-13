@@ -1,0 +1,13 @@
+{
+  "id": "USERNAME/group43-ecg-pipeline-submission",
+  "title": "group43-ecg-pipeline-submission",
+  "code_file": "submission_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_internet": false,
+  "competition_sources": ["physionet-ecg-image-digitization"],
+  "dataset_sources": ["USERNAME/group43-ceng313-code"],
+  "kernel_sources": []
+}
