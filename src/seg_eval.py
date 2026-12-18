@@ -31,7 +31,7 @@ def _rectify_job(args):
 
 
 def evaluate(model, comp_dir, record_ids, fs_of, tpl, grid_lines, types=TYPES_ALL, thresholds=(0.5,),
-             device="cuda", workers=4, out_csv=None, decodes=("centre", "extent")):
+             device="cuda", workers=4, out_csv=None, decodes=("centre", "extent"), col_thr=-2.0):
     import multiprocessing as mp
     global _TPL
     _TPL = tpl
@@ -53,7 +53,8 @@ def evaluate(model, comp_dir, record_ids, fs_of, tpl, grid_lines, types=TYPES_AL
             for dec in decodes:
                 if dec == "colcentroid":                     # model trained on sparse column labels
                     for rs in ("linear", "fourier"):
-                        p = read_page(page, fs, valid=valid, row_scores=logit, decode=dec, resample=rs)
+                        p = read_page(page, fs, valid=valid, row_scores=logit, decode=dec, resample=rs,
+                                      score_zero=col_thr)   # same logit threshold as the submission
                         row[f"unet_colcentroid_{rs}"] = record_linear_snr(gt, p, fs)
                     continue
                 for thr in thresholds:
