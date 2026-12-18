@@ -6,3 +6,6 @@ pillow
 gdown
 pyarrow
 jupyter
+opencv-python>=4.8
+torch
+timm
