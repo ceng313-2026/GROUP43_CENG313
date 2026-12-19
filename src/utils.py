@@ -67,35 +67,3 @@ def submission_frame(test: 'pd.DataFrame', preds: dict = None) -> 'pd.DataFrame'
         ids.extend(f"{image_id}_{k}_{lead}" for k in range(n))
         values.append(v)
     return pd.DataFrame({"id": ids, "value": np.concatenate(values) if values else np.zeros(0)})
-
-
-# ----------------------------------------------------------------------------
-# Plotting (Assignment 2)
-# ----------------------------------------------------------------------------
-
-def plot_lead(ax, truth, pred, fs: int, t0: float = 0.0, title: str = None):
-    """Truth and prediction of one lead; the prediction gets the best constant offset (free in the metric)."""
-    truth = np.asarray(truth, float)
-    pred = np.asarray(pred, float)[:len(truth)]
-    t = t0 + np.arange(len(truth)) / fs
-    ax.plot(t, truth, lw=1.0, label="truth")
-    ax.plot(t[:len(pred)], pred - np.mean(pred) + np.mean(truth[:len(pred)]), lw=0.9, label="prediction")
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel("mV")
-    if title:
-        ax.set_title(title)
-    ax.legend(loc="upper right", fontsize=8)
-
-
-def draw_truth_on_page(ax, page_rgb, gt, fs: int):
-    """Show a page in template coordinates with the true signals drawn where the template expects them."""
-    from .data import extract_lead_signal
-    from .layout import ROWS, lead_positions
-    ax.imshow(page_rgb)
-    for r, row in enumerate(ROWS):
-        for c, lead in enumerate(row):
-            x, y = lead_positions(extract_lead_signal(gt, lead), fs, r, c)
-            ax.plot(x, y, lw=0.5, color="tab:cyan")
-    x, y = lead_positions(extract_lead_signal(gt, "II"), fs, 3, 0)
-    ax.plot(x, y, lw=0.5, color="tab:cyan")
-    ax.set_axis_off()

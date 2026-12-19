@@ -16,5 +16,23 @@ reports/
 # artifacts & legacy local notebooks
 cv_scores.csv
 notebooks/
-onboarding_aleksei.md
-assignment1_explainer.md
+
+# Assignment 2: derived caches, Kaggle kernel outputs and model weights (not part of the repo)
+experiments/stage1/cache_pages*/
+experiments/stage2/cache_probs*/
+experiments/stage2/cache_logits*/
+kaggle/*_out*/
+kaggle/train_push/trace_unet.pt
+kaggle/train_push/val_scores.csv
+*.pt
+experiments/**/*.jpg
+# analysis of the external reference pipeline's outputs (background only, not our work)
+experiments/error_analysis/
+# Kaggle: only the final submission notebook (kaggle/final_submission_v10.ipynb) is in the repo
+kaggle/build_*.py
+kaggle/nbtools.py
+kaggle/*_push/
+kaggle/stage1_submission.ipynb
+# local report builder
+experiments/report/
+experiments/stage1/kaggle_template_page.png

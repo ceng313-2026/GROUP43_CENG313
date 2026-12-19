@@ -1,297 +1,262 @@
-"""Map a scanned page onto the clean 2200 x 1700 page template.
+"""Rectification: map a scanned or photographed ECG page onto the clean page layout.
 
-Every page carries the same printed grid (1 mm small squares, 5 mm big squares), and the grid is
-printed together with the trace. So the grid tells us where the template is on the page:
+Every ECG image in this competition is a print of the same page layout (type 0001, 2200 x 1700 px):
+the grid, the lead labels, the calibration pulses and the header text sit at the same pixels on
+every record. Only the traces differ. So any photo or scan can be brought back onto that layout,
+without training anything, in two steps:
 
-  1. rotation: turn the page until the grid lines are straight (sharpest line profiles);
-  2. scale: the grid pitch, separately in x and y, from a harmonic comb fit over the whole page;
-  3. shift: the grid phase gives the position modulo one big square, and the calibration pulses
-     and the four trace rows pick the right square;
-  4. local correction: the grid is measured again in small windows of the warped page, and a
-     smooth displacement field locks the page onto the template grid (scans are not perfectly
-     linear, the right edge is often off by 5-10 px).
+1. Global step. SIFT keypoints of the image are matched to a *layout template* (the pixel-wise
+   median of a few clean pages: the record-specific traces vanish in the median, the shared layout
+   stays). A homography is fitted to the matches with MAGSAC (robust to wrong matches), and the image
+   is warped into the template frame.
+2. Local step. Paper is not flat and scanners/printers stretch the page a little, so a homography
+   leaves a few pixels of error that grow towards the page edges. The red grid is identical on every
+   page, so for small overlapping tiles we measure the remaining shift between the image's grid and
+   the template grid (phase correlation), smooth these shifts into a displacement field, and resample.
 
-The result is an image in template coordinates, so the clean-page reader (reader.py) can be used
-on it unchanged.
+After rectify(), the layout constants of src/layout.py (px per second, px per mV, row baselines)
+hold for the returned image.
 """
+from pathlib import Path
+
 import cv2
 import numpy as np
-from scipy import ndimage
 
-from .layout import (BIG_SQUARE, GRID_X0, GRID_Y0, PULSE_X, TEMPLATE_H, TEMPLATE_W, ZERO_Y)
-
-
-# ----------------------------------------------------------------------------
-# Grid signal
-# ----------------------------------------------------------------------------
-
-def is_colour(rgb: np.ndarray) -> bool:
-    """True when the page has a coloured (red) grid, False for black-and-white pages."""
-    im = rgb.astype(np.int16)
-    red = im[..., 0] - np.maximum(im[..., 1], im[..., 2])
-    return bool(np.percentile(red, 95) > 20)
-
-
-def grid_map(rgb: np.ndarray) -> np.ndarray:
-    """Float map where the printed grid is bright: redness on colour pages, darkness on B/W pages."""
-    im = rgb.astype(np.float32)
-    if is_colour(rgb):
-        return np.clip(im[..., 0] - 0.5 * (im[..., 1] + im[..., 2]), 0, None)
-    return 255.0 - im.mean(axis=2)
+PAGE_W, PAGE_H = 2200, 1700
+MATCH_SIDE = 1600          # images are matched at this longest side (speed); warps use full resolution
 
 
 # ----------------------------------------------------------------------------
-# Global estimates: rotation, pitch, phase
+# Layout template
 # ----------------------------------------------------------------------------
 
-def _rotate(img, deg):
-    h, w = img.shape[:2]
-    M = cv2.getRotationMatrix2D((w / 2, h / 2), deg, 1.0)
-    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=0)
+class LayoutTemplate:
+    """The shared page layout and everything precomputed from it."""
+
+    def __init__(self, page_bgr: np.ndarray):
+        assert page_bgr.shape[:2] == (PAGE_H, PAGE_W), page_bgr.shape
+        self.page = page_bgr
+        self.sift = cv2.SIFT_create(nfeatures=12000)
+        small, self.scale = _resize_longest(cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY), MATCH_SIDE)
+        self.kp, self.desc = self.sift.detectAndCompute(small, None)
+        self.grid = grid_map(page_bgr)
+
+    @classmethod
+    def from_clean_pages(cls, paths):
+        """Median of several clean (type 0001) pages: traces and patient text vanish, the layout stays."""
+        pages = [cv2.imread(str(p), cv2.IMREAD_COLOR) for p in paths]
+        pages = [p for p in pages if p is not None and p.shape[:2] == (PAGE_H, PAGE_W)]
+        if not pages:
+            raise ValueError("no readable clean pages")
+        return cls(np.median(np.stack(pages), axis=0).astype(np.uint8))
+
+    def save(self, path):
+        cv2.imwrite(str(path), self.page)
+
+    @classmethod
+    def load(cls, path):
+        return cls(cv2.imread(str(path), cv2.IMREAD_COLOR))
 
 
-def _sharpness(profile):
-    d = np.diff(profile)
-    return float((d * d).sum())
-
-
-def estimate_rotation(g: np.ndarray, max_deg: float = 3.0) -> float:
-    """Angle (degrees, OpenCV convention) that makes the grid lines horizontal and vertical."""
-    small = cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-
-    def score(a):
-        r = _rotate(small, a)
-        return _sharpness(r.sum(0)) + _sharpness(r.sum(1))
-
-    best = max(np.arange(-max_deg, max_deg + 1e-9, 0.1), key=score)
-    return float(max(np.arange(best - 0.1, best + 0.1 + 1e-9, 0.01), key=score))
-
-
-def _highpass(profile):
-    p = np.asarray(profile, np.float32)
-    return p - cv2.blur(p.reshape(1, -1), (101, 1)).ravel()
-
-
-def _dtft_mag(p, freqs):
-    x = np.arange(len(p))
-    return np.abs(np.exp(-2j * np.pi * np.outer(freqs, x)) @ p)
-
-
-def estimate_pitch(profile: np.ndarray, lo: float, hi: float, harmonics: int = 10) -> float:
-    """Big-square pitch (px) of a line profile: the period whose harmonics carry the most energy.
-
-    Using ten harmonics over the whole page makes the estimate precise to about 0.01 %, which matters
-    because a 1 % error in the time scale costs more than a 10 % error in amplitude.
-    """
-    p = _highpass(profile) * np.hanning(len(profile))
-
-    def comb(pitches):
-        pitches = np.asarray(pitches)
-        return sum(_dtft_mag(p, h / pitches) ** 2 for h in range(1, harmonics + 1))
-
-    grid = np.linspace(lo, hi, 400)
-    best = grid[np.argmax(comb(grid))]
-    step = grid[1] - grid[0]
-    for _ in range(3):
-        fine = np.linspace(best - 2 * step, best + 2 * step, 41)
-        best = fine[np.argmax(comb(fine))]
-        step = fine[1] - fine[0]
-    return float(best)
-
-
-def _phase(profile, period):
-    """Position of a line comb with this period (lines at phase + k*period) and its strength."""
-    p = profile - np.mean(profile)
-    x = np.arange(len(p))
-    z = (p * np.exp(-2j * np.pi * x / period)).sum()
-    return float((-np.angle(z) / (2 * np.pi) * period) % period), float(abs(z) / (np.abs(p).sum() + 1e-9))
-
-
-def _wrap(d, period):
-    return (d + period / 2) % period - period / 2
+def default_template_paths(train_dir, record_ids):
+    return [Path(train_dir) / str(r) / f"{r}-0001.png" for r in record_ids]
 
 
 # ----------------------------------------------------------------------------
-# Global affine map
+# Step 1: global homography
 # ----------------------------------------------------------------------------
 
-def _coarse_ink(rgb):
-    """Rough trace ink (0..1) used only to choose the right big square: dark and not red."""
-    im = rgb.astype(np.float32)
-    gray = im.mean(axis=2)
-    red = im[..., 0] - np.maximum(im[..., 1], im[..., 2])
-    med, low = np.percentile(gray, 50), np.percentile(gray, 3)
-    w = np.clip((med - gray) / max(1.0, med - low), 0, 1)
-    w[red > 40] = 0
-    return w
+def _resize_longest(img, side):
+    s = side / max(img.shape[:2])
+    return cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), s
 
 
-def warp_to_template(rgb: np.ndarray, M: np.ndarray) -> np.ndarray:
-    """Resample an image into template coordinates; M maps template (u, v) to image (x, y)."""
-    return cv2.warpAffine(rgb, M, (TEMPLATE_W, TEMPLATE_H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                          borderValue=(255, 255, 255))
+def plausible_homography(H, img_shape, min_area=0.08, max_area=1.2) -> bool:
+    """Reject degenerate fits (e.g. the whole image collapsed onto one point, which RANSAC can
+    accept when many matches come from the repetitive grid). The page outline, mapped back into
+    the image, must be a convex quadrilateral covering a sensible share of the image."""
+    if H is None or not np.all(np.isfinite(H)):
+        return False
+    try:
+        Hinv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return False
+    page = np.float32([[0, 0], [PAGE_W, 0], [PAGE_W, PAGE_H], [0, PAGE_H]]).reshape(-1, 1, 2)
+    quad = cv2.perspectiveTransform(page, Hinv).reshape(-1, 2)
+    if not np.all(np.isfinite(quad)) or not cv2.isContourConvex(quad.astype(np.float32)):
+        return False
+    area = cv2.contourArea(quad.astype(np.float32)) / float(img_shape[0] * img_shape[1])
+    return min_area <= area <= max_area
 
 
-def affine_to_template(rgb: np.ndarray, max_deg: float = 3.0, search: int = 3):
-    """2 x 3 matrix mapping template (u, v) to image (x, y), plus diagnostics."""
-    g = grid_map(rgb)
-    H, W = g.shape
-    angle = estimate_rotation(g, max_deg)
-    R = cv2.getRotationMatrix2D((W / 2, H / 2), angle, 1.0)          # image -> deskewed
-    gd = cv2.warpAffine(g, R, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
-    prof_x = gd[int(H * .05):int(H * .95)].sum(0)
-    prof_y = gd[:, int(W * .05):int(W * .95)].sum(1)
-    px = estimate_pitch(prof_x, 0.80 * BIG_SQUARE, 1.10 * BIG_SQUARE)
-    py = estimate_pitch(prof_y, 0.80 * BIG_SQUARE, 1.10 * BIG_SQUARE)
-    phx, cfx = _phase(_highpass(prof_x), px)
-    phy, cfy = _phase(_highpass(prof_y), py)
-    sx, sy = px / BIG_SQUARE, py / BIG_SQUARE
-    Rinv = np.vstack([cv2.invertAffineTransform(R), [0, 0, 1]])      # deskewed -> image
+# (ratio test, RANSAC variant, reprojection threshold in px): tried in order until one fit is plausible
+_ATTEMPTS = ((0.8, cv2.USAC_MAGSAC, 6.0), (0.75, cv2.USAC_MAGSAC, 4.0), (0.8, cv2.RANSAC, 8.0),
+             (0.7, cv2.USAC_ACCURATE, 5.0))
 
-    def compose(m, n):
-        A = np.array([[sx, 0, phx - sx * GRID_X0 + m * px],
-                      [0, sy, phy - sy * GRID_Y0 + n * py],
-                      [0, 0, 1]])
-        return (Rinv @ A)[:2]
 
-    # the grid fixes the position up to whole big squares: find them from the content
-    ink = _coarse_ink(warp_to_template(rgb, compose(0, 0)))
-    rows_profile = ink[:, 150:2080].sum(1)
-    best, bm, bn = -1.0, 0, 0
-    for n in range(-search, search + 1):
-        sc_y = sum(rows_profile[int(round(z + n * BIG_SQUARE)) - 4:int(round(z + n * BIG_SQUARE)) + 5].sum()
-                   for z in ZERO_Y if 4 < z + n * BIG_SQUARE < TEMPLATE_H - 5)
-        for m in range(-search, search + 1):
-            sc_x = 0.0
-            for z in ZERO_Y:
-                zz = int(round(z + n * BIG_SQUARE))
-                if not 90 < zz < TEMPLATE_H:
-                    continue
-                band = ink[zz - 78:zz - 2]
-                for x in PULSE_X:
-                    xx = int(round(x + m * BIG_SQUARE))
-                    if 2 < xx < TEMPLATE_W - 3:
-                        sc_x += band[:, xx - 2:xx + 3].max(axis=1).sum()
-            if sc_y + 3 * sc_x > best:
-                best, bm, bn = sc_y + 3 * sc_x, m, n
-    info = dict(angle=angle, sx=sx, sy=sy, grid_strength=min(cfx, cfy), shift_squares=(bm, bn),
-                content_score=float(best))
-    return compose(bm, bn), info
+def global_homography(img_bgr: np.ndarray, tpl: LayoutTemplate):
+    """Homography image -> template frame, or (None, 0) if no plausible one can be found."""
+    small, s = _resize_longest(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), MATCH_SIDE)
+    kp, desc = tpl.sift.detectAndCompute(small, None)
+    if desc is None or len(kp) < 20:
+        return None, 0
+    pairs = cv2.BFMatcher().knnMatch(desc, tpl.desc, k=2)
+    for ratio, method, thresh_px in _ATTEMPTS:
+        good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < ratio * p[1].distance]
+        # one-to-one: keep only the best match per template keypoint. Without this, many image
+        # keypoints on the repetitive grid match the same template keypoint, and a homography that
+        # collapses the whole image onto that point counts all of them as inliers.
+        best = {}
+        for m in good:
+            if m.trainIdx not in best or m.distance < best[m.trainIdx].distance:
+                best[m.trainIdx] = m
+        good = list(best.values())
+        if len(good) < 12:
+            continue
+        src = np.float32([kp[m.queryIdx].pt for m in good]) / s
+        dst = np.float32([tpl.kp[m.trainIdx].pt for m in good]) / tpl.scale
+        H, mask = cv2.findHomography(src, dst, method, thresh_px)
+        if plausible_homography(H, img_bgr.shape):
+            return H, int(mask.sum())
+    return None, 0
 
 
 # ----------------------------------------------------------------------------
-# Local correction
+# Step 2: local refinement on the grid
 # ----------------------------------------------------------------------------
 
-def local_grid_field(g: np.ndarray, win: int = 200, step: int = 100):
-    """Where the printed grid really is, window by window, in a page already in template coordinates.
+def grid_map(img_bgr: np.ndarray) -> np.ndarray:
+    """Float map that is high on grid lines.
 
-    Returns (DX, DY, CF, cxs, cys): the grid line expected at template x = u is found at u + DX
-    (same for y), measured in windows centred on cxs x cys; CF is the grid strength per window.
-    The big-square phase gives a coarse offset, the small-square phase refines it.
-    """
-    H, W = g.shape
-    cys = np.arange(win // 2, H - win // 2 + 1, step)
-    cxs = np.arange(win // 2, W - win // 2 + 1, step)
-    DX = np.full((len(cys), len(cxs)), np.nan)
-    DY = DX.copy()
-    CF = np.zeros_like(DX)
-    small = BIG_SQUARE / 5
-    for i, yc in enumerate(cys):
-        for j, xc in enumerate(cxs):
-            y0, x0 = yc - win // 2, xc - win // 2
-            patch = g[y0:y0 + win, x0:x0 + win]
-            res = []
-            for prof, origin, start in ((np.median(patch, axis=0), GRID_X0, x0),
-                                        (np.median(patch, axis=1), GRID_Y0, y0)):
-                ph1, c1 = _phase(prof, BIG_SQUARE)
-                ph5, c5 = _phase(prof, small)
-                d1 = _wrap(ph1 - (origin - start), BIG_SQUARE)
-                d5 = _wrap(ph5 - (origin - start), small)
-                res.append((d5 + np.round((d1 - d5) / small) * small, min(c1, c5)))
-            DX[i, j], DY[i, j] = res[0][0], res[1][0]
-            CF[i, j] = min(res[0][1], res[1][1])
-    return DX, DY, CF, cxs, cys
+    Colour pages: redness (red minus the larger of green/blue). Black-and-white pages have no red,
+    so there we use darkness relative to the local background. Very dark pixels (the trace, text)
+    are capped so that the periodic grid dominates the correlation."""
+    b, g, r = [c.astype(np.float32) for c in cv2.split(img_bgr)]
+    red = np.clip(r - np.maximum(g, b), 0, None)
+    if np.percentile(red, 99) > 25:                        # colour page
+        m = red
+    else:                                                  # black-and-white page
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        bg = cv2.medianBlur(gray.astype(np.uint8), 21).astype(np.float32)
+        m = np.clip(bg - gray, 0, None)
+    cap = np.percentile(m[m > 0], 90) if np.any(m > 0) else 1.0
+    return np.minimum(m, cap) / (cap + 1e-6)
 
 
-def _smooth_field(F, CF, cxs, cys, W, H, min_conf=0.05):
-    G = np.where(CF >= min_conf, F, np.nan)
-    G = np.where(np.isfinite(G), G, np.nanmedian(G) if np.isfinite(G).any() else 0.0)
-    G = ndimage.median_filter(G, size=3, mode='nearest')
-    G = ndimage.gaussian_filter(G, 0.8, mode='nearest')
-    yi = np.interp(np.arange(H), cys, np.arange(len(cys)))
-    xi = np.interp(np.arange(W), cxs, np.arange(len(cxs)))
-    return ndimage.map_coordinates(G, np.meshgrid(yi, xi, indexing='ij'), order=1, mode='nearest').astype(np.float32)
+def phase_correlate(a: np.ndarray, b: np.ndarray, win: np.ndarray):
+    """Shift (dx, dy) such that b(x, y) ~ a(x - dx, y - dy), and the peak response in [0, 1].
+
+    Our own numpy version of cv2.phaseCorrelate: the OpenCV function changed between versions
+    (OpenCV 4.x on Kaggle gave unusable shifts/responses where 5.x works), so the result must not
+    depend on the installed OpenCV. Normalised cross-power spectrum -> inverse FFT -> peak, refined
+    to sub-pixel by the weighted centroid of its 5 x 5 neighbourhood; the response is the sum of that
+    neighbourhood (1.0 for a perfect match)."""
+    A = np.fft.rfft2(a * win)
+    B = np.fft.rfft2(b * win)
+    R = np.conj(A) * B
+    R /= np.abs(R) + 1e-9
+    c = np.fft.fftshift(np.fft.irfft2(R, s=a.shape))
+    h, w = c.shape
+    py, px = np.unravel_index(int(np.argmax(c)), c.shape)
+    ys, xs = np.arange(py - 2, py + 3), np.arange(px - 2, px + 3)
+    nb = c[np.ix_(ys % h, xs % w)]
+    wts = np.clip(nb, 0, None)
+    tot = float(wts.sum())
+    if tot <= 0:
+        return (0.0, 0.0), 0.0
+    cy = float((wts.sum(1) * ys).sum() / tot)
+    cx = float((wts.sum(0) * xs).sum() / tot)
+    return (cx - w // 2, cy - h // 2), float(nb.sum())
 
 
-def refine_with_grid(rgb_t: np.ndarray, win: int = 200, step: int = 100):
-    """Second pass: lock a page in template coordinates exactly onto the template grid."""
-    g = grid_map(rgb_t)
-    H, W = g.shape
-    DX, DY, CF, cxs, cys = local_grid_field(g, win, step)
-    dx = _smooth_field(DX, CF, cxs, cys, W, H)
-    dy = _smooth_field(DY, CF, cxs, cys, W, H)
-    uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-    out = cv2.remap(rgb_t, uu + dx, vv + dy, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
-    info = dict(field_median_abs=float(np.nanmedian(np.abs(np.r_[DX.ravel(), DY.ravel()]))),
-                field_max_abs=float(np.nanmax(np.abs(np.r_[DX.ravel(), DY.ravel()]))),
-                local_grid_strength=float(np.median(CF)))
-    return out, info
+def local_shift_field(img_grid, tpl_grid, tile=192, step=96, max_shift=12.0, min_resp=0.08):
+    """Per-tile (dx, dy) such that img(x + dx, y + dy) matches tpl(x, y). Returns a coarse field."""
+    H, W = tpl_grid.shape
+    ys = list(range(0, H - tile + 1, step))
+    xs = list(range(0, W - tile + 1, step))
+    win = np.outer(np.hanning(tile), np.hanning(tile)).astype(np.float32)
+    dx = np.full((len(ys), len(xs)), np.nan, np.float32)
+    dy = np.full_like(dx, np.nan)
+    for i, y in enumerate(ys):
+        for j, x in enumerate(xs):
+            a = tpl_grid[y:y + tile, x:x + tile]
+            b = img_grid[y:y + tile, x:x + tile]
+            if b.mean() < 0.01:                             # nothing there (outside the paper)
+                continue
+            (sx, sy), resp = phase_correlate(a, b, win)
+            if resp >= min_resp and abs(sx) <= max_shift and abs(sy) <= max_shift:
+                dx[i, j], dy[i, j] = sx, sy
+    return dx, dy, ys, xs, tile
 
 
-def to_template(rgb: np.ndarray, local: bool = True):
-    """Full rectification of a scan: global affine map, then (optionally) the local grid correction."""
-    M, info = affine_to_template(rgb)
-    out = warp_to_template(rgb, M)
+def _fill_and_smooth(f):
+    """Fill missing tiles from their valid neighbours (repeated 3x3 averaging, so a rejected tile
+    near a curled page edge takes the shift of the tiles next to it rather than the page median),
+    then remove outliers and smooth."""
+    if np.all(np.isnan(f)):
+        return np.zeros_like(f)
+    f = f.astype(np.float32).copy()
+    k = np.ones((3, 3), np.float32)
+    while np.isnan(f).any():
+        valid = (~np.isnan(f)).astype(np.float32)
+        s = cv2.filter2D(np.nan_to_num(f), -1, k, borderType=cv2.BORDER_CONSTANT)
+        n = cv2.filter2D(valid, -1, k, borderType=cv2.BORDER_CONSTANT)
+        fill = np.isnan(f) & (n > 0)
+        f[fill] = s[fill] / n[fill]
+    f = cv2.medianBlur(f, 3) if min(f.shape) >= 3 else f
+    return cv2.GaussianBlur(f, (0, 0), 1.0)
+
+
+def dense_field(dx, dy, ys, xs, tile, shape):
+    """Upsample the per-tile shifts (measured at tile centres) to a per-pixel field."""
+    H, W = shape
+    dx, dy = _fill_and_smooth(dx), _fill_and_smooth(dy)
+    cy = np.array(ys) + tile / 2
+    cx = np.array(xs) + tile / 2
+    gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
+    # bilinear interpolation on the tile-centre lattice, clamped at the borders
+    fy = np.clip(np.interp(gy[:, 0], cy, np.arange(len(cy))), 0, len(cy) - 1)
+    fx = np.clip(np.interp(gx[0], cx, np.arange(len(cx))), 0, len(cx) - 1)
+    map_x = cv2.remap(dx, np.tile(fx, (H, 1)).astype(np.float32), np.tile(fy[:, None], (1, W)).astype(np.float32),
+                      cv2.INTER_LINEAR)
+    map_y = cv2.remap(dy, np.tile(fx, (H, 1)).astype(np.float32), np.tile(fy[:, None], (1, W)).astype(np.float32),
+                      cv2.INTER_LINEAR)
+    return gx + map_x, gy + map_y
+
+
+# ----------------------------------------------------------------------------
+# Public entry point
+# ----------------------------------------------------------------------------
+
+# coarse to fine: (tile px, step px, largest accepted shift px). The coarse pass catches the larger
+# displacements of curled page edges; shifts stay below half the major-grid period (39.4 px) so the
+# periodic grid cannot lock onto the wrong line.
+LOCAL_SCHEDULE = ((384, 192, 18.0), (192, 96, 10.0), (192, 96, 6.0))
+
+
+def rectify(img_bgr: np.ndarray, tpl: LayoutTemplate, local: bool = True, local_iters: int = 3):
+    """Warp an ECG image into the template frame.
+
+    Returns (rectified_bgr, info). info['ok'] is False when no homography was found; the image is
+    then only resized to the page size, which is the best guess left. info['valid'] is a boolean
+    mask of the page pixels that come from inside the original image (the rest is white fill)."""
+    info = {"ok": False, "inliers": 0, "local_shift_px": 0.0, "valid": np.ones((PAGE_H, PAGE_W), bool)}
+    H, inliers = global_homography(img_bgr, tpl)
+    if H is None:
+        return cv2.resize(img_bgr, (PAGE_W, PAGE_H), interpolation=cv2.INTER_AREA), info
+    info.update(ok=True, inliers=inliers, H=H)
+    out = cv2.warpPerspective(img_bgr, H, (PAGE_W, PAGE_H), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+    valid = cv2.warpPerspective(np.full(img_bgr.shape[:2], 255, np.uint8), H, (PAGE_W, PAGE_H),
+                                flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     if local:
-        out, linfo = refine_with_grid(out)
-        info.update(linfo)
+        for tile, step, max_shift in LOCAL_SCHEDULE[:local_iters]:
+            dx, dy, ys, xs, tile = local_shift_field(grid_map(out), tpl.grid, tile, step, max_shift)
+            if np.all(np.isnan(dx)):
+                break
+            info["local_shift_px"] = float(np.nanmedian(np.hypot(dx, dy)))
+            mx, my = dense_field(dx, dy, ys, xs, tile, out.shape[:2])
+            out = cv2.remap(out, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+            valid = cv2.remap(valid, mx, my, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    info["valid"] = valid > 0
     return out, info
-
-
-# ----------------------------------------------------------------------------
-# Photos: find the sheet of paper first
-# ----------------------------------------------------------------------------
-
-def page_quad(rgb: np.ndarray, work: int = 1000):
-    """Corners (top-left, top-right, bottom-right, bottom-left) of the largest bright, low-colour
-    region of a photo, i.e. the sheet of paper. Returns None when no region is found."""
-    H, W = rgb.shape[:2]
-    s = work / max(H, W)
-    small = cv2.resize(rgb, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV).astype(np.float32)
-    score = cv2.GaussianBlur(hsv[..., 2] - 0.6 * hsv[..., 1], (0, 0), 3)
-    score8 = np.clip(score, 0, 255).astype(np.uint8)
-    thr, _ = cv2.threshold(score8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = cv2.morphologyEx((score > thr).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
-    if n < 2:
-        return None
-    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    cnts, _ = cv2.findContours((lab == k).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    hull = cv2.convexHull(max(cnts, key=cv2.contourArea))
-    peri = cv2.arcLength(hull, True)
-    quad = None
-    for eps in np.linspace(0.01, 0.08, 15):
-        ap = cv2.approxPolyDP(hull, eps * peri, True)
-        if len(ap) == 4:
-            quad = ap.reshape(4, 2).astype(np.float32)
-            break
-    if quad is None:
-        quad = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
-    ssum, diff = quad.sum(1), np.diff(quad, axis=1).ravel()
-    ordered = np.array([quad[np.argmin(ssum)], quad[np.argmin(diff)], quad[np.argmax(ssum)], quad[np.argmax(diff)]])
-    return ordered / s
-
-
-def photo_to_template(rgb: np.ndarray):
-    """Photo of a page: turn it to landscape, flatten the sheet with a perspective warp, then treat it
-    like a scan (to_template). Works on some photos only; the decision layer catches the rest."""
-    im = rgb if rgb.shape[1] >= rgb.shape[0] else np.ascontiguousarray(np.rot90(rgb, 1))
-    quad = page_quad(im)
-    if quad is None:
-        raise ValueError('no page found')
-    dst = np.array([[0, 0], [TEMPLATE_W - 1, 0], [TEMPLATE_W - 1, TEMPLATE_H - 1], [0, TEMPLATE_H - 1]], np.float32)
-    Hm = cv2.getPerspectiveTransform(quad.astype(np.float32), dst)
-    page = cv2.warpPerspective(im, Hm, (TEMPLATE_W, TEMPLATE_H), flags=cv2.INTER_AREA, borderValue=(255, 255, 255))
-    return to_template(page)
