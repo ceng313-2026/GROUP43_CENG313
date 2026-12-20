@@ -63,15 +63,20 @@ def to_input(img_bgr_u8: np.ndarray, y0: int = 0, x0: int = 0) -> torch.Tensor:
 
 
 @torch.no_grad()
-def predict_page(model: nn.Module, page_bgr: np.ndarray, device="cuda", half=True, logits=False) -> np.ndarray:
+def predict_page(model: nn.Module, page_bgr: np.ndarray, device="cuda", half=True, logits=False,
+                 shift=(0, 0)) -> np.ndarray:
     """(4, H, W) float32 probabilities for a whole rectified page (padded to a multiple of 32).
-    logits=True returns the raw logits: thresholds very close to probability 1 need them."""
+    logits=True returns the raw logits: thresholds very close to probability 1 need them.
+    shift=(dy, dx): run the network on the page moved by (dy, dx) px (white fill; the coordinate
+    channels keep the true page positions) and move the result back. Used for test-time augmentation:
+    the encoder samples the page on a stride-32 grid, so a shifted copy gives a different prediction."""
     half = half and str(device).startswith("cuda")
     H, W = page_bgr.shape[:2]
-    ph, pw = (-H) % 32, (-W) % 32
-    padded = np.pad(page_bgr, ((0, ph), (0, pw), (0, 0)), constant_values=255)
-    x = to_input(padded)[None].to(device)
+    dy, dx = int(shift[0]), int(shift[1])
+    ph, pw = (-(H + dy)) % 32, (-(W + dx)) % 32
+    padded = np.pad(page_bgr, ((dy, ph), (dx, pw), (0, 0)), constant_values=255)
+    x = to_input(padded, y0=-dy, x0=-dx)[None].to(device)
     with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=half):
         raw = model(x)
     out = raw.float() if logits else torch.sigmoid(raw.float())
-    return out[0, :, :H, :W].cpu().numpy()
+    return out[0, :, dy:dy + H, dx:dx + W].cpu().numpy()

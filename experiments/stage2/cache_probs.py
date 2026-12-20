@@ -15,6 +15,7 @@ from src.seg_model import TraceUNet, predict_page
 
 PAGES = os.environ.get('PAGES_DIR', f'{ROOT}/experiments/stage1/cache_pages')
 OUT = os.environ.get('PROBS_DIR', f'{ROOT}/experiments/stage2/cache_probs')
+SHIFT = tuple(int(v) for v in os.environ.get('SHIFT', '0,0').split(','))   # (dy, dx) test-time shift, see predict_page
 
 if __name__ == '__main__':
     torch.set_num_threads(12)
@@ -30,7 +31,7 @@ if __name__ == '__main__':
         out = f'{OUT}/{os.path.basename(p)[:-4]}.npz'
         if os.path.exists(out):
             continue
-        prob = predict_page(model, cv2.imread(p, cv2.IMREAD_COLOR), device=dev)
+        prob = predict_page(model, cv2.imread(p, cv2.IMREAD_COLOR), device=dev, shift=SHIFT)
         if os.environ.get('LOGITS'):        # logit in 0.1 steps, offset 100: covers -10 .. +15.5
             p = np.clip(prob.astype(np.float64), 1e-12, 1 - 1e-12)
             q = np.clip(np.round(np.log(p / (1 - p)) * 10) + 100, 0, 255).astype(np.uint8)

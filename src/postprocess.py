@@ -78,3 +78,9 @@ def fuse_lead_ii(preds: dict, w_short: float = 1.35) -> dict:
     strip[:n] = (w_short * short[:n] + strip[:n]) / (w_short + 1)
     out["II"] = strip
     return out
+
+
+def average_signals(reads: list) -> dict:
+    """Lead-wise mean of several readings of the same page (e.g. of test-time shifted predictions).
+    Averaging the signals beat averaging the logits in our tests (idea adapted from the 3rd place solution)."""
+    return {lead: np.mean([np.asarray(r[lead], float) for r in reads], axis=0) for lead in reads[0]}

@@ -8,7 +8,9 @@ Variants
   jump{m}       base + drop columns more than m px from the median of their 9 neighbours
   ...+fuse{w}   lead II fusion: the first 2.5 s of the rhythm strip averaged with the short lead-II
                 cell, weights w (short) : 1 (strip). Idea adapted from the 1st-3rd place write-ups.
-Usage: [ONLY=base,track0.1] eval_tracking.py [OUT_CSV]"""
+Test-time shifts: PROBS_DIR=cache,cache_s16_16,cache_s8_24 (cache_probs.py with SHIFT=dy,dx) averages the logits,
+add TTA_MODE=signal to average the signals instead.
+Usage: [ONLY=base,track0.1] [PROBS_DIR=dir1,dir2] eval_tracking.py [OUT_CSV]"""
 import os, sys
 from multiprocessing import get_context
 import cv2
@@ -20,7 +22,7 @@ sys.path.insert(0, ROOT); sys.path.insert(0, f'{ROOT}/experiments/stage1')
 from eval_reader import IDS, TYPES
 from src.metric import record_linear_snr
 from src.template_reader import read_page
-from src.postprocess import fuse_lead_ii
+from src.postprocess import average_signals, fuse_lead_ii
 
 PAGES = os.environ.get('PAGES_DIR', f'{ROOT}/experiments/stage1/cache_pages')
 PROBS = os.environ.get('PROBS_DIR', f'{ROOT}/experiments/stage2/cache_logits_sparse')
@@ -36,12 +38,18 @@ def job(args):
     rid, ty, fs = args
     page = cv2.imread(f'{PAGES}/{rid}-{ty}.png', cv2.IMREAD_COLOR)
     valid = cv2.imread(f'{PAGES}/{rid}-{ty}.valid.png', cv2.IMREAD_GRAYSCALE) > 0
-    logit = (np.load(f'{PROBS}/{rid}-{ty}.npz')['logit_q'].astype(np.float32) - 100) / 10
+    # PROBS_DIR may list several logit caches (comma-separated, e.g. shifted copies for test-time
+    # augmentation): their logits are averaged.
+    # TTA_MODE=signal reads each cache on its own and averages the signals instead.
+    logits = [(np.load(f'{d}/{rid}-{ty}.npz')['logit_q'].astype(np.float32) - 100) / 10 for d in PROBS.split(',')]
+    signal_avg = os.environ.get('TTA_MODE') == 'signal'
+    logit = logits if signal_avg else [np.mean(logits, axis=0)]
     gt = pd.read_csv(f'{ROOT}/data/train/{rid}/{rid}.csv')
     row = dict(record=rid, variant=ty)
     for name, kw in READERS.items():
-        p = read_page(page, fs, valid=valid, row_scores=logit, decode='colcentroid', score_zero=THR,
-                      resample='linear', col_kwargs=kw)
+        reads = [read_page(page, fs, valid=valid, row_scores=lg, decode='colcentroid', score_zero=THR,
+                           resample='linear', col_kwargs=kw) for lg in logit]
+        p = average_signals(reads)
         row[name] = record_linear_snr(gt, p, fs)
         for w in FUSE:
             row[f'{name}+fuse{w}'] = record_linear_snr(gt, fuse_lead_ii(p, w), fs)
@@ -60,7 +68,7 @@ def table(df):
 if __name__ == '__main__':
     train = pd.read_csv(f'{ROOT}/data/train.csv'); train['id'] = train['id'].astype(str)
     fs_of = dict(zip(train.id, train.fs))
-    jobs = [(r, t, int(fs_of[r])) for r in IDS for t in TYPES if os.path.exists(f'{PROBS}/{r}-{t}.npz')]
+    jobs = [(r, t, int(fs_of[r])) for r in IDS for t in TYPES if all(os.path.exists(f'{d}/{r}-{t}.npz') for d in PROBS.split(','))]
     with get_context('fork').Pool(int(os.environ.get('WORKERS', '4'))) as pool:
         df = pd.DataFrame(pool.map(job, jobs))
     out = sys.argv[1] if len(sys.argv) > 1 else f'{ROOT}/experiments/stage2/eval_tracking.csv'
