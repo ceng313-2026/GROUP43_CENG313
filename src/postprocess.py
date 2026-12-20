@@ -63,3 +63,18 @@ def project_limb_leads(preds: dict, w_strip=1.0, w_cell=1.0, update_strip=False)
 
 def apply_gain(preds: dict, gain: float) -> dict:
     return {k: np.asarray(v, float) * gain for k, v in preds.items()}
+
+
+def fuse_lead_ii(preds: dict, w_short: float = 1.35) -> dict:
+    """Lead II is printed twice: the short cell (row 2, first 2.5 s) and the 10 s rhythm strip. Average
+    the first 2.5 s of the strip with the short cell, weights w_short : 1. Needs 'II_short' (read_page).
+    Idea adapted from: the 1st-3rd place solutions of the PhysioNet ECG digitization competition
+    (1st place weights 1.35 : 1)."""
+    if "II_short" not in preds or "II" not in preds:
+        return preds
+    out = dict(preds)
+    short, strip = np.asarray(preds["II_short"], float), np.asarray(preds["II"], float).copy()
+    n = min(len(short), len(strip))
+    strip[:n] = (w_short * short[:n] + strip[:n]) / (w_short + 1)
+    out["II"] = strip
+    return out
