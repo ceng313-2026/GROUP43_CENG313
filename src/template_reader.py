@@ -240,20 +240,24 @@ def centreline_points(score: np.ndarray, tops, bots, x0, score_zero=0.0, col_thr
 
 
 def column_centroid(score: np.ndarray, x0: int, x1: int, y_zero: float, half_band: int, y_max: int,
-                    keep=None, thr=0.0, win=2, max_jump=None, pos_weight=20.0):
+                    keep=None, thr=0.0, win=2, max_jump=None, pos_weight=20.0, track=None, k_peaks=3):
     """y (px, sub-pixel) of the trace in every column x0..x1-1, for a model trained on the sparse
     column labels (src/labels.render_sparse): the logit maximum inside the row's band, refined by
     the probability-weighted mean of the rows within +-win px of it. NaN where the maximum logit
     is below thr (no trace found) or outside `keep` (pixels from inside the original image).
     max_jump: optional, drop a column whose y differs from the median of its 9 neighbours by more
     than this many px (isolated wrong maxima).
+    track: optional jump penalty (logit units per px). Instead of the plain maximum of each column,
+    pick one of the k_peaks highest local maxima per column by dynamic programming (Viterbi):
+    maximise the sum of peak logits minus track * |y jump| between neighbouring columns, so a strong
+    wrong peak (text, a neighbouring trace, a stain) loses against the continuous trace.
     pos_weight: the BCE positive weight used in training. It inflates the predicted probabilities
     (p = w*t / (w*t + 1 - t) for a target t); the weights are mapped back to t before averaging."""
     y0, y1 = int(max(0, y_zero - half_band)), int(min(y_max, y_zero + half_band))
     band = score[y0:y1, x0:x1].astype(np.float32)
     if keep is not None:
         band = np.where(keep[y0:y1, x0:x1], band, -1e4)
-    k = band.argmax(0)
+    k = band.argmax(0) if track is None else _track_peaks(band, thr, track, k_peaks)
     cols = np.arange(band.shape[1])
     peak = band[k, cols]
     p = 1 / (1 + np.exp(-np.clip(band, -30, 30)))
@@ -270,6 +274,36 @@ def column_centroid(score: np.ndarray, x0: int, x1: int, y_zero: float, half_ban
         med = generic_filter(y, np.nanmedian, size=9, mode="nearest")
         y[np.abs(y - med) > max_jump] = np.nan
     return y
+
+
+def _track_peaks(band: np.ndarray, thr: float, penalty: float, k: int) -> np.ndarray:
+    """Row index per column of band (rows x cols): Viterbi path over the k strongest local maxima of
+    each column. Score = sum of peak logits - penalty * |row jump|. Columns without a peak >= thr
+    keep their plain maximum (column_centroid marks them as missing anyway) and do not break the
+    path: the jump is measured to the last column that had a peak."""
+    h, w = band.shape
+    up = np.vstack([band[:1] - 1, band[:-1]]); dn = np.vstack([band[1:], band[-1:] - 1])
+    is_max = (band >= up) & (band > dn) & (band >= thr)
+    masked = np.where(is_max, band, -np.inf)
+    order = np.argsort(-masked, axis=0)[:k]                 # (k, w) candidate rows, best first
+    cand_s = np.take_along_axis(masked, order, 0)           # their logits (-inf = no candidate)
+    out = band.argmax(0)
+    cols = np.flatnonzero(np.isfinite(cand_s[0]))
+    if len(cols) == 0:
+        return out
+    score = cand_s[:, cols[0]].copy()
+    back = np.zeros((len(cols), k), int)
+    for j in range(1, len(cols)):
+        c, p = cols[j], cols[j - 1]
+        jump = np.abs(order[:, c][:, None] - order[:, p][None, :]).astype(np.float32)   # (cur, prev)
+        tot = score[None, :] - penalty * jump
+        back[j] = tot.argmax(1)
+        score = tot.max(1) + cand_s[:, c]
+    i = int(np.argmax(score))
+    for j in range(len(cols) - 1, -1, -1):
+        out[cols[j]] = order[i, cols[j]]
+        i = back[j, i]
+    return out
 
 
 def _points_to_samples(xs, ys, x0, ncols, fs, seconds, edge_px=3, resample=None):
@@ -320,7 +354,7 @@ PAGE_MARGIN = 25          # px kept clear of the page edge (scanned paper edges,
 
 def read_page(page_bgr: np.ndarray, fs: int, grid_lines: np.ndarray = None, valid: np.ndarray = None,
               decode: str = "centre", band: float = 0.9, weak=None, row_masks=None, row_scores=None,
-              score_zero: float = 0.0, resample: str = None):
+              score_zero: float = 0.0, resample: str = None, col_kwargs: dict = None):
     """{lead: mV array} for the 12 leads (II = the 10 s rhythm strip). Missing leads are zeros.
     The short lead-II cell (row 2, first 2.5 s) is returned as 'II_short' (for the limb-lead repair).
 
@@ -332,7 +366,8 @@ def read_page(page_bgr: np.ndarray, fs: int, grid_lines: np.ndarray = None, vali
     and decode='centreline'. score_zero: the score of 'no evidence' (0 for logits); centreline
     weights each pixel by max(0, score - score_zero). decode='colcentroid' (model trained on the sparse
     column labels) needs only row_scores as logits; score_zero is then the logit threshold.
-    resample: 'linear' or 'fourier' (pixel positions -> samples); default: module setting RESAMPLE."""
+    resample: 'linear' or 'fourier' (pixel positions -> samples); default: module setting RESAMPLE.
+    col_kwargs: extra arguments for column_centroid (e.g. track=0.1, max_jump=10)."""
     keep = None
     if decode == "colcentroid":
         masks = [np.zeros((1, 1), bool)] * 4                # no masks: read from row_scores directly
@@ -352,7 +387,8 @@ def read_page(page_bgr: np.ndarray, fs: int, grid_lines: np.ndarray = None, vali
 
     def read(x0, x1, row, seconds):
         if decode == "colcentroid":
-            ys = column_centroid(row_scores[row], x0, x1, ZERO_Y[row], half, y_max, keep=keep, thr=score_zero)
+            ys = column_centroid(row_scores[row], x0, x1, ZERO_Y[row], half, y_max, keep=keep, thr=score_zero,
+                                 **(col_kwargs or {}))
             ok = np.isfinite(ys)
             y = _points_to_samples((x0 + np.arange(x1 - x0))[ok], ys[ok], x0, x1 - x0, fs, seconds, resample=resample)
             n = int(np.floor(fs * seconds))
