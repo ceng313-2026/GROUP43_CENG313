@@ -28,7 +28,7 @@ kaggle/train_push/val_scores.csv
 experiments/**/*.jpg
 # analysis of the external reference pipeline's outputs (background only, not our work)
 experiments/error_analysis/
-# Kaggle: only the final submission notebook (kaggle/final_submission_v10.ipynb) is in the repo
+# Kaggle: only the final submission notebook (kaggle/final_submission_v13.ipynb) is in the repo
 kaggle/build_*.py
 kaggle/nbtools.py
 kaggle/*_push/

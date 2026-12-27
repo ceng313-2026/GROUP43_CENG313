@@ -76,10 +76,15 @@ Our own three-stage pipeline (all code in `src/`, no Kaggle notebook code):
    training images whose pixel labels were made automatically: each scan or photo is registered
    onto its own clean page and the ground truth is drawn at its template position. The final model
    is trained on sparse labels: at most 2 pixels per column, weighted by the sub-pixel height of the
-   true signal (idea adapted from the 2nd place solution).
-3. **Read** (`src/template_reader.py`): in each column of a lead's cell, takes the U-Net's most
-   confident row and the weighted mean height of the rows around it ('colcentroid' decode), then
-   converts px to mV and s with the paper scale.
+   true signal (idea adapted from the 2nd place solution). At test time it runs with 3-shift
+   test-time augmentation (`predict_page(..., shift=...)`).
+3. **Read and post-process** (`src/template_reader.py`, `src/postprocess.py`): in each column of a
+   lead's cell, reads the sub-pixel trace height around the U-Net logit peak ('colcentroid' decode)
+   with **Viterbi peak tracking** across the top 3 peaks per column to reject spikes from text or
+   neighbouring rows, then converts px to mV and s with the paper scale. The 3 shifted TTA readings
+   are averaged at the signal level (`average_signals`, idea adapted from the 3rd place solution),
+   and the first 2.5 s of the 10 s lead-II rhythm strip are fused with the short lead-II cell at
+   1.35 : 1 weight (`fuse_lead_ii`, idea adapted from the 1st–3rd place solutions).
 
 ### Results — Assignment 2
 
@@ -92,14 +97,19 @@ Our own three-stage pipeline (all code in `src/`, no Kaggle notebook code):
 | rectify + U-Net (model 2) + 'ridge' reader | 13.04 | 11.891 | 11.634 |
 | rectify + U-Net (model 2) + 'centreline' reader | 13.64 | 12.309 | 12.004 |
 | rectify + U-Net (model 2, fine-tuned) + 'centreline' reader | 13.83 | 12.367 | 12.042 |
-| **rectify + U-Net (model 3, sparse column labels) + 'colcentroid' reader, final** | **18.38** | **15.569** | **15.341** |
+| rectify + U-Net (model 3, sparse column labels) + 'colcentroid' reader (v10) | 18.38 | 15.569 | 15.341 |
+| + Viterbi peak tracking (0.02) + lead II fusion (1.35:1) | 18.69 | – | – |
+| **+ 3-shift TTA with signal averaging, final (v13)** | **18.80** | **15.738** | **15.494** |
 
 Model 1 was trained on a dataset with badly aligned labels, model 2 on the corrected dataset
 (notebook section 3). The 'ridge' reader takes, in each column, the row where the U-Net is most
-confident. 'centreline' also reads steep QRS flanks row by row. The final model 3 is trained on sparse
+confident. 'centreline' also reads steep QRS flanks row by row. Model 3 is trained on sparse
 column labels (at most 2 pixels per column, encoding the sub-pixel signal height) and read with
-'colcentroid'. The limb-lead projection (`src/postprocess.py`) helps locally but lowered the
-leaderboard score twice, so it is off. Details, per image type
+'colcentroid' (v10). On top of model 3, Viterbi tracking in `colcentroid`, lead II fusion
+(`fuse_lead_ii`), and 3-shift TTA with signal averaging (`average_signals`) add +0.41 dB locally
+(18.39 → 18.80 dB on the same logit cache; 19.64 dB on all 270 images) and +0.17 dB on the Kaggle
+private test set (v13). The limb-lead projection (`project_limb_leads` in `src/postprocess.py`)
+helps locally but lowered the leaderboard score twice, so it stays off. Details, per image type
 and every intermediate submission: notebook sections 5, 7 and 8.
 
 ## How to run
@@ -118,7 +128,7 @@ The whole notebook runs in a few minutes. The classical CV baseline (section 5.2
 works the same way. It reads the saved evaluation results from `experiments/` and recomputes the
 illustrations on a few images. The full evaluations, the dataset build and the training ran in Kaggle
 kernels (hours of GPU time). The evaluation scripts are in `experiments/`, and the final
-submission notebook is `kaggle/final_submission_v10.ipynb`. The trained weights
+submission notebook is `kaggle/final_submission_v13.ipynb`. The trained weights
 (`trace_unet.pt`, 98 MB) are the output of our Kaggle training kernel and are not in the repository.
 Without them the notebook skips the live U-Net demo cell.
 
@@ -155,10 +165,12 @@ without running anything. If GitHub cannot display one, use
 | 2026-12-10 | `group43-stage2-unet-hybrid` v7 | 'centreline' decode + limb-lead projection incl. rhythm strip | 10.999 | 11.172 |
 | 2026-12-10 | `group43-stage2-unet-hybrid` v8 | 'centreline' decode alone | 12.004 | 12.309 |
 | 2026-12-10 | `group43-stage2-unet-hybrid` v9 | v8 with the U-Net fine-tuned 5.5 h more (`group43-train-unet-ft`) | 12.042 | 12.367 |
-| 2026-12-14 | `group43-stage2-unet-hybrid` v10 | U-Net retrained on sparse column labels (`group43-train-unet-sparse`, idea adapted from the 2nd place solution) + 'colcentroid' decode | **15.341** | **15.569** |
+| 2026-12-14 | `group43-stage2-unet-hybrid` v10 | U-Net retrained on sparse column labels (`group43-train-unet-sparse`, idea adapted from the 2nd place solution) + 'colcentroid' decode | 15.341 | 15.569 |
+| 2026-12-20 | `group43-v13-track-fuse-tta` v1 | v10 + Viterbi peak tracking in 'colcentroid' (0.02) + lead II fusion (1.35:1) + 3-shift TTA with signal averaging | **15.494** | **15.738** |
 
 Screenshots: [`submissions/submissions.png`](submissions/submissions.png) (Assignment 1),
-[`submissions/submissions_a2.png`](submissions/submissions_a2.png) (Assignment 2).
+[`submissions/submissions_a2.png`](submissions/submissions_a2.png) (Assignment 2, v1–v10),
+[`submissions/final_submission.png`](submissions/final_submission.png) (Assignment 2, final v13).
 
 ## Progress log
 
@@ -177,6 +189,8 @@ Screenshots: [`submissions/submissions.png`](submissions/submissions.png) (Assig
 | 2026-12-10 | Emircan | decode/threshold sweep for the retrained model on cached logits. New 'ridge' decode (11.89 dB private). `assignment2_solution.ipynb` report, README |
 | 2026-12-10 | Emircan | error analysis (QRS flanks). 'centreline' decode (12.31 dB private). Projection tested on the leaderboard and dropped. Fine-tuning run of the U-Net (12.37 dB private) |
 | 2026-12-13/14 | Emircan | label-ceiling measurements. Sparse column labels (`render_sparse`) and 'colcentroid' decode. U-Net retrained on them (15.57 dB private) |
+| 2026-12-19/20 | Aleksei | merged branch onto the U-Net pipeline. Added Viterbi peak tracking in `colcentroid`, lead II fusion (`fuse_lead_ii`), and 3-shift test-time augmentation with signal averaging (`predict_page`, `average_signals`). Local scans+photos 18.39 → 18.80 dB; Kaggle submission `group43-v13-track-fuse-tta` v1 (15.74 dB private) |
+| 2026-12-27 | Aleksei | merged upgrades to `main`; updated final Kaggle notebook (`final_submission_v13.ipynb`), submission screenshot, Assignment 2 report notebook, and README |
 
 ## Repository layout
 
@@ -201,9 +215,9 @@ Screenshots: [`submissions/submissions.png`](submissions/submissions.png) (Assig
 │   ├── seg_train.py    A2: training loop, augmentation, loss (run in a Kaggle GPU kernel)
 │   ├── seg_eval.py     A2: validation of the full pipeline with the official metric
 │   ├── template_reader.py  A2 stage 3: trace tracking and px -> mV/s decoding
-│   └── postprocess.py  A2: limb-lead projection (evaluated, not used in the final pipeline)
+│   └── postprocess.py  A2: lead II fusion, TTA signal averaging, and limb-lead projection (projection off in final pipeline)
 ├── experiments/        A2 evaluation scripts and their result CSVs (stage1/, stage2/, pseudo_labels/)
-├── kaggle/             A2: final_submission_v10.ipynb, the notebook of our best Kaggle submission
+├── kaggle/             A2: final_submission_v13.ipynb, the notebook of our best Kaggle submission
 │                       (its code cells are copies of src/, weights are not committed)
 └── submissions/        Kaggle score screenshots
 ```
